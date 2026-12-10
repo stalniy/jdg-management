@@ -135,7 +135,7 @@ To download UPP for DRA:
 Create new DRA:
 1. Open e-Płatnik > Kreatory > Obsługa rozliczenia > Dalej
 2. Nowy komplet rozliczeniowy na podstawie danych z poprzedniego miesiąca
-3. Field wypadkowe for preferencyjnego ZUS should be as emerytalne/rentowe.
+3. For preferencyjny ZUS, fill **Podstawa wymiaru składki na ubezpieczenie wypadkowe** with the same **base amount** as **Podstawa wymiaru składek na ubezpieczenia emerytalne i rentowe**. For a full month in 2026 at the minimum preferential base, enter **1441,80 zł** ([ZUS rates for 2026](https://www.zus.pl/baza-wiedzy/skladki-wskazniki-odsetki/skladki/wysokosc-skladek-na-ubezpieczenia-spoleczne)). If you declare a higher base or your base is reduced for a partial month, copy the applicable emerytalne/rentowe base for that month. This field takes the base, not the calculated contribution (e.g. **24,08 zł** at a 1.67% accident insurance rate).
 4. Oblicz
 5. Fundusz Pracy > Anuluj
 6. Wylicz > Weryfikuj (verification status - Brak is ok)
