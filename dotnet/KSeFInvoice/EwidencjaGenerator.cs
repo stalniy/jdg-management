@@ -46,7 +46,6 @@ public sealed class EwidencjaGenerator(
 
         foreach (var file in invoiceFiles)
         {
-            var confirmationPdfPath = FindConfirmationPdf(file);
             if (!File.Exists(file.SubmissionPath))
                 throw new InvalidOperationException($"Missing KSeF submission sidecar for '{file.InputPath}': expected '{file.SubmissionPath}'.");
 
@@ -81,6 +80,9 @@ public sealed class EwidencjaGenerator(
             if (string.Equals(currency, "PLN", StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            var confirmationPdfPath = FindConfirmationPdf(file);
+            if (confirmationPdfPath == null)
+                continue;
             DateOnly transactionDate = await transactionDateProvider.GetTransactionDateAsync(confirmationPdfPath, ct);
             if (transactionDate.Year != requestedMonth.Year || transactionDate.Month != requestedMonth.Month)
                 continue;
@@ -201,7 +203,7 @@ public sealed class EwidencjaGenerator(
         };
     }
 
-    private static string FindConfirmationPdf(InvoiceInputFile file)
+    private static string? FindConfirmationPdf(InvoiceInputFile file)
     {
         string directory = Path.GetDirectoryName(file.InputPath)
             ?? throw new InvalidOperationException($"Cannot determine directory for '{file.InputPath}'.");
@@ -223,7 +225,7 @@ public sealed class EwidencjaGenerator(
 
         return candidates.Count switch
         {
-            0 => throw new InvalidOperationException($"Missing confirmation PDF for '{file.InputPath}'. Expected a '*Potwierdzenie*.pdf' file matching '{baseName}'."),
+            0 => null,
             1 => candidates[0],
             _ => throw new InvalidOperationException($"Multiple confirmation PDFs match '{file.InputPath}': {string.Join(", ", candidates)}"),
         };

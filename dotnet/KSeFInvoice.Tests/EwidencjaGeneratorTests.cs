@@ -10,7 +10,7 @@ public sealed class EwidencjaGeneratorTests
     public async Task PlnInvoice_PlacesRevenueInDefaultRyczaltColumn()
     {
         using var fixture = new EwidencjaFixture();
-        fixture.AddInvoice("f-01-07-2026", currency: "PLN", unitPrice: 1000m, transactionDate: new DateOnly(2026, 7, 10));
+        fixture.AddInvoice("f-01-07-2026", currency: "PLN", unitPrice: 1000m, transactionDate: new DateOnly(2026, 7, 10), includeConfirmation: false);
 
         var result = await fixture.BuildAsync("2026-07");
         var entry = Assert.Single(result.Document.Entries);
@@ -20,6 +20,70 @@ public sealed class EwidencjaGeneratorTests
         Assert.Equal(0m, entry.AmountForRate(8.5m));
         Assert.Equal(1000m, result.Document.TotalRevenue);
         Assert.Empty(fixture.ExchangeRateProvider.Calls);
+        Assert.Empty(fixture.TransactionDateCalls);
+    }
+
+    [Fact]
+    public async Task MissingConfirmation_KeepsForeignCurrencyRevenueAndSkipsCurrencyDifference()
+    {
+        using var fixture = new EwidencjaFixture();
+        var saleDate = new DateOnly(2026, 7, 5);
+        fixture.ExchangeRateProvider.Set("USD", saleDate, 4m);
+        fixture.AddInvoice(
+            "f-01-07-2026",
+            currency: "USD",
+            unitPrice: 100m,
+            saleDate: "2026-07-05",
+            transactionDate: new DateOnly(2026, 7, 10),
+            submissionRate: 3.7m,
+            includeConfirmation: false);
+
+        var result = await fixture.BuildAsync("2026-07");
+        var entry = Assert.Single(result.Document.Entries);
+
+        Assert.Equal("USŁUGI PROGRAMISTYCZNE", entry.Notes);
+        Assert.Equal(saleDate, entry.EntryDate);
+        Assert.Equal(saleDate, entry.RevenueDate);
+        Assert.Equal(400m, entry.RevenuePln);
+        Assert.Equal(400m, result.Document.TotalRevenue);
+        Assert.Equal(400m, result.Document.TotalsByRate[12m]);
+        Assert.Empty(result.MissingCurrencyDifferenceData);
+        Assert.Empty(fixture.TransactionDateCalls);
+        Assert.Equal(("USD", saleDate), Assert.Single(fixture.ExchangeRateProvider.Calls));
+    }
+
+    [Fact]
+    public async Task MissingConfirmation_ContinuesProcessingInvoicesWithConfirmation()
+    {
+        using var fixture = new EwidencjaFixture();
+        fixture.ExchangeRateProvider.Set("USD", new DateOnly(2026, 7, 5), 4m);
+        fixture.ExchangeRateProvider.Set("USD", new DateOnly(2026, 7, 10), 4.1m);
+        fixture.AddInvoice(
+            "f-01-07-2026",
+            currency: "USD",
+            unitPrice: 100m,
+            saleDate: "2026-07-05",
+            transactionDate: new DateOnly(2026, 7, 10),
+            includeConfirmation: false);
+        fixture.AddInvoice(
+            "f-02-07-2026",
+            currency: "USD",
+            unitPrice: 200m,
+            saleDate: "2026-07-05",
+            transactionDate: new DateOnly(2026, 7, 10),
+            submissionRate: 4m);
+
+        var result = await fixture.BuildAsync("2026-07");
+
+        Assert.Equal(3, result.Document.Entries.Count);
+        Assert.Equal(new[] { 1, 2, 3 }, result.Document.Entries.Select(entry => entry.Lp));
+        var difference = Assert.Single(result.Document.Entries, entry => entry.Notes == "Różnica kursowa");
+        Assert.Equal("f-02-07-2026", difference.SourceBaseName);
+        Assert.Equal(20m, difference.RevenuePln);
+        Assert.Equal(1220m, result.Document.TotalRevenue);
+        Assert.Equal(1220m, result.Document.TotalsByRate[12m]);
+        Assert.Empty(result.MissingCurrencyDifferenceData);
+        Assert.EndsWith("f-02-07-2026-Potwierdzenie.pdf", Assert.Single(fixture.TransactionDateCalls), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -199,6 +263,7 @@ public sealed class EwidencjaGeneratorTests
         private readonly FakeTransactionDateProvider _transactionDateProvider = new();
 
         public FakeExchangeRateProvider ExchangeRateProvider { get; } = new();
+        public IReadOnlyList<string> TransactionDateCalls => _transactionDateProvider.Calls;
 
         public void AddInvoice(
             string baseName,
@@ -209,7 +274,8 @@ public sealed class EwidencjaGeneratorTests
             string? saleDate = null,
             string? ksefNumber = "123-KSEF",
             decimal? submissionRate = null,
-            string? exchangeDifferenceDocumentNumber = null)
+            string? exchangeDifferenceDocumentNumber = null,
+            bool includeConfirmation = true)
         {
             string monthDirectory = Path.Combine(_root, "2026-07");
             Directory.CreateDirectory(monthDirectory);
@@ -220,9 +286,12 @@ public sealed class EwidencjaGeneratorTests
             string saleDateValue = saleDate ?? transactionDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
             File.WriteAllText(yamlPath, BuildYaml(invoiceNumber, issueDate, saleDateValue, currency, unitPrice, exchangeDifferenceDocumentNumber));
-            File.WriteAllText(confirmationPath, "not used by fake provider");
             File.WriteAllText(submissionPath, BuildSubmissionJson(yamlPath, invoiceNumber, issueDate, saleDateValue, currency, unitPrice, ksefNumber, submissionRate));
-            _transactionDateProvider.Set(confirmationPath, transactionDate);
+            if (includeConfirmation)
+            {
+                File.WriteAllText(confirmationPath, "not used by fake provider");
+                _transactionDateProvider.Set(confirmationPath, transactionDate);
+            }
         }
 
         public Task<EwidencjaGenerationResult> BuildAsync(string month)
@@ -374,11 +443,13 @@ public sealed class EwidencjaGeneratorTests
     private sealed class FakeTransactionDateProvider : ITransactionDateProvider
     {
         private readonly Dictionary<string, DateOnly> _dates = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> Calls { get; } = [];
 
         public void Set(string path, DateOnly date) => _dates[path] = date;
 
         public Task<DateOnly> GetTransactionDateAsync(string pdfPath, CancellationToken ct = default)
         {
+            Calls.Add(pdfPath);
             if (!_dates.TryGetValue(pdfPath, out var date))
                 throw new InvalidOperationException($"No transaction date fixture for {pdfPath}.");
 

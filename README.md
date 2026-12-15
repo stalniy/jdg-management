@@ -90,9 +90,11 @@ For each invoice in `invoices/yyyy-MM`, the command expects:
 
 - `{invoice}.yaml`
 - `{invoice}.ksef-submission.json`
-- a matching `*Potwierdzenie*.pdf`
+- optionally, a matching `*Potwierdzenie*.pdf` for currency difference entries
 
 Invoice service rows use YAML `SaleDate` for both `Data wpisu` and `Data uzyskania przychodu`; foreign-currency service revenue is converted with the NBP average rate from the last published working day preceding `SaleDate`. The PDF text layer is parsed for `Data transakcji` only to generate `Różnica kursowa` rows.
+
+If the confirmation PDF is missing, the invoice service row is still included and currency difference entries are skipped. PLN invoices do not require a confirmation PDF.
 
 For foreign-currency invoices, `Różnica kursowa` rows are calculated automatically from:
 
