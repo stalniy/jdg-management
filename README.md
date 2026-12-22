@@ -86,13 +86,17 @@ Generate a monthly printable ewidencja PDF from YAML invoices, KSeF submission s
 dotnet run --project dotnet/KSeFInvoice/KSeFInvoice.csproj -- ewidencja --month 2026-07
 ```
 
+By default, the command searches the requested invoice month and the preceding month. Only revenue with a sale date in the requested month and currency differences with a payment date in that month are included. Missing month directories are skipped, so a month can contain only currency differences from earlier invoices.
+
+Use `--lookback-months 0` to search only the requested month, or increase the lookback for older unpaid invoices. For example, `--month 2026-12 --lookback-months 3` searches September through December 2026.
+
 For each invoice in `invoices/yyyy-MM`, the command expects:
 
 - `{invoice}.yaml`
 - `{invoice}.ksef-submission.json`
 - optionally, a matching `*Potwierdzenie*.pdf` for currency difference entries
 
-Invoice service rows use YAML `SaleDate` for both `Data wpisu` and `Data uzyskania przychodu`; foreign-currency service revenue is converted with the NBP average rate from the last published working day preceding `SaleDate`. The PDF text layer is parsed for `Data transakcji` only to generate `Różnica kursowa` rows.
+Invoice service rows use YAML `SaleDate` for both `Data wpisu` and `Data uzyskania przychodu`. Foreign-currency service revenue reuses the NBP rate stored in the KSeF submission when it matches the invoice currency and sale date, with an NBP lookup as fallback. The PDF text layer is parsed for `Data transakcji` only to generate `Różnica kursowa` rows.
 
 If the confirmation PDF is missing, the invoice service row is still included and currency difference entries are skipped. PLN invoices do not require a confirmation PDF.
 
@@ -103,7 +107,7 @@ For foreign-currency invoices, `Różnica kursowa` rows are calculated automatic
 - the NBP average rate from the last published working day preceding `Data transakcji`
 - the exchange rate stored in `{invoice}.ksef-submission.json`
 
-The RKUR document number is generated from the invoice number by default. Override it in YAML when you need to match an accountant-provided sequence:
+The RKUR document number is generated from the invoice number by default. For payments in a different month, the original revenue month is included, for example `RKUR/01/2026-11/2026/USD` for a November invoice paid in December 2026. Override it in YAML when you need to match an accountant-provided sequence:
 
 ```yaml
 Payment:

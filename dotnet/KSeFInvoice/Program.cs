@@ -149,12 +149,13 @@ return;
 async Task RunEwidencjaAsync(string[] commandArgs)
 {
     DateOnly month = ParseMonth(commandArgs);
+    int lookbackMonths = ParseLookbackMonths(commandArgs);
     var generator = new EwidencjaGenerator(
         inputService,
         new PdfTransactionDateExtractor(),
         exchangeRateService);
 
-    var result = await generator.GenerateAsync(invoicesRootPath, month);
+    var result = await generator.GenerateAsync(invoicesRootPath, month, lookbackMonths: lookbackMonths);
     string relativeOutputPath = Path.GetRelativePath(Directory.GetCurrentDirectory(), result.OutputPath);
 
     Console.WriteLine($"Generated ewidencja PDF: {relativeOutputPath}");
@@ -168,6 +169,22 @@ async Task RunEwidencjaAsync(string[] commandArgs)
     Console.WriteLine("Currency-difference rows were not generated for invoice(s) missing settlement data:");
     foreach (string missing in result.MissingCurrencyDifferenceData)
         Console.WriteLine($"  {missing}");
+}
+
+int ParseLookbackMonths(string[] commandArgs)
+{
+    for (int i = 0; i < commandArgs.Length; i++)
+    {
+        if (!string.Equals(commandArgs[i], "--lookback-months", StringComparison.OrdinalIgnoreCase))
+            continue;
+
+        if (i + 1 >= commandArgs.Length || !int.TryParse(commandArgs[i + 1], out int months) || months < 0)
+            throw new InvalidOperationException("--lookback-months requires a nonnegative integer.");
+
+        return months;
+    }
+
+    return EwidencjaGenerator.DefaultLookbackMonths;
 }
 
 DateOnly ParseMonth(string[] commandArgs)

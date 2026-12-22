@@ -7,15 +7,18 @@ public sealed class EwidencjaGenerator(
     ITransactionDateProvider transactionDateProvider,
     IExchangeRateProvider exchangeRateProvider)
 {
+    public const int DefaultLookbackMonths = 1;
+
     private const string ProgrammingServicesNote = "USŁUGI PROGRAMISTYCZNE";
     private const string CurrencyDifferenceNote = "Różnica kursowa";
 
     public async Task<EwidencjaGenerationResult> GenerateAsync(
         string invoicesRootPath,
         DateOnly month,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int lookbackMonths = DefaultLookbackMonths)
     {
-        var result = await BuildAsync(invoicesRootPath, month, ct);
+        var result = await BuildAsync(invoicesRootPath, month, ct, lookbackMonths);
         string html = EwidencjaHtmlGenerator.Generate(result.Document);
         await InvoicePdfGenerator.GenerateAsync(html, result.OutputPath, new PdfGenerationOptions { Landscape = true });
         return result;
@@ -24,27 +27,36 @@ public sealed class EwidencjaGenerator(
     public async Task<EwidencjaGenerationResult> BuildAsync(
         string invoicesRootPath,
         DateOnly month,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int lookbackMonths = DefaultLookbackMonths)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(lookbackMonths);
         DateOnly requestedMonth = new(month.Year, month.Month, 1);
         string monthFolder = Path.Combine(invoicesRootPath, requestedMonth.ToString("yyyy-MM", CultureInfo.InvariantCulture));
 
-        if (!Directory.Exists(monthFolder))
-            throw new InvalidOperationException($"Invoice folder '{monthFolder}' does not exist.");
-
-        var invoiceFiles = inputService
+        var currentMonthFiles = inputService
             .DiscoverInputFiles(monthFolder)
             .Where(file => file.Format == InvoiceSourceFormat.Yaml)
-            .OrderBy(file => file.InputPath, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        var invoiceFiles = new List<InvoiceInputFile>(currentMonthFiles);
+        int availableMonths = (requestedMonth.Year - 1) * 12 + requestedMonth.Month - 1;
+        int monthsToCheck = Math.Min(lookbackMonths, availableMonths);
+
+        for (int offset = 1; offset <= monthsToCheck; offset++)
+        {
+            DateOnly sourceMonth = requestedMonth.AddMonths(-offset);
+            string sourceFolder = Path.Combine(invoicesRootPath, sourceMonth.ToString("yyyy-MM", CultureInfo.InvariantCulture));
+            invoiceFiles.AddRange(inputService.DiscoverInputFiles(sourceFolder)
+                .Where(file => file.Format == InvoiceSourceFormat.Yaml));
+        }
 
         if (invoiceFiles.Count == 0)
-            throw new InvalidOperationException($"No YAML invoices found in '{monthFolder}'.");
+            throw new InvalidOperationException($"No YAML invoices found from {requestedMonth.AddMonths(-monthsToCheck):yyyy-MM} through {requestedMonth:yyyy-MM} under '{invoicesRootPath}'.");
 
         var entries = new List<EwidencjaEntry>();
         var missingCurrencyDifferenceData = new List<string>();
 
-        foreach (var file in invoiceFiles)
+        foreach (var file in invoiceFiles.OrderBy(file => file.InputPath, StringComparer.OrdinalIgnoreCase))
         {
             if (!File.Exists(file.SubmissionPath))
                 throw new InvalidOperationException($"Missing KSeF submission sidecar for '{file.InputPath}': expected '{file.SubmissionPath}'.");
@@ -55,12 +67,13 @@ public sealed class EwidencjaGenerator(
 
             string currency = InvoiceMath.GetCurrency(loadedInvoice.InvoiceData);
             DateOnly saleDate = InvoiceMath.ParseDate(InvoiceMath.GetSaleDate(loadedInvoice.InvoiceData), "SaleDate");
+            var storedRevenueRate = GetStoredRevenueRate(submission.InvoiceData, currency, saleDate);
             decimal revenueInInvoiceCurrency = InvoiceMath.GetTotals(loadedInvoice.InvoiceData).Net;
             string sourceBaseName = Path.GetFileNameWithoutExtension(file.InputPath);
 
             if (saleDate.Year == requestedMonth.Year && saleDate.Month == requestedMonth.Month)
             {
-                var saleRate = await GetExchangeRateAsync(currency, saleDate, ct);
+                var saleRate = storedRevenueRate ?? await GetExchangeRateAsync(currency, saleDate, ct);
                 decimal revenuePln = ConvertRevenueToPln(currency, revenueInInvoiceCurrency, saleRate);
 
                 entries.Add(new EwidencjaEntry
@@ -81,8 +94,10 @@ public sealed class EwidencjaGenerator(
                 continue;
 
             var confirmationPdfPath = FindConfirmationPdf(file);
-            if (confirmationPdfPath == null)
+            if (confirmationPdfPath == null) {
+                Console.WriteLine("Confirmation PDF not found. Skipping course rate difference generation.");
                 continue;
+            }
             DateOnly transactionDate = await transactionDateProvider.GetTransactionDateAsync(confirmationPdfPath, ct);
             if (transactionDate.Year != requestedMonth.Year || transactionDate.Month != requestedMonth.Month)
                 continue;
@@ -91,7 +106,7 @@ public sealed class EwidencjaGenerator(
 
             var difference = TryCreateCurrencyDifferenceEntry(
                 loadedInvoice.InvoiceData,
-                submission,
+                storedRevenueRate,
                 sourceBaseName,
                 transactionDate,
                 settlementRate,
@@ -122,8 +137,12 @@ public sealed class EwidencjaGenerator(
             TotalRevenue = RoundPln(entries.Sum(entry => entry.RevenuePln)),
         };
 
-        string outputBaseName = entries.LastOrDefault()?.SourceBaseName
-            ?? Path.GetFileNameWithoutExtension(invoiceFiles.Last().InputPath);
+        var currentMonthSourceNames = currentMonthFiles
+            .Select(file => Path.GetFileNameWithoutExtension(file.InputPath))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        string outputBaseName = entries.LastOrDefault(entry => currentMonthSourceNames.Contains(entry.SourceBaseName))?.SourceBaseName
+            ?? Path.GetFileNameWithoutExtension(currentMonthFiles.LastOrDefault()?.InputPath)
+            ?? requestedMonth.ToString("yyyy-MM", CultureInfo.InvariantCulture);
         string outputPath = Path.Combine(monthFolder, $"{outputBaseName}-ewidencja.pdf");
 
         return new EwidencjaGenerationResult
@@ -132,6 +151,22 @@ public sealed class EwidencjaGenerator(
             OutputPath = outputPath,
             MissingCurrencyDifferenceData = missingCurrencyDifferenceData,
         };
+    }
+
+    private static InvoiceExchangeRate? GetStoredRevenueRate(InvoiceData submittedInvoice, string currency, DateOnly saleDate)
+    {
+        var rate = submittedInvoice.ExchangeRate;
+        if (rate == null || rate.Rate <= 0m ||
+            !string.Equals(rate.Currency, currency, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(InvoiceMath.GetCurrency(submittedInvoice), currency, StringComparison.OrdinalIgnoreCase) ||
+            InvoiceMath.ParseDate(InvoiceMath.GetSaleDate(submittedInvoice), "SaleDate") != saleDate ||
+            !DateOnly.TryParseExact(rate.EffectiveDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var effectiveDate) ||
+            effectiveDate >= saleDate)
+        {
+            return null;
+        }
+
+        return rate;
     }
 
     private async Task<InvoiceExchangeRate?> GetExchangeRateAsync(
@@ -161,7 +196,7 @@ public sealed class EwidencjaGenerator(
 
     private static EwidencjaEntry? TryCreateCurrencyDifferenceEntry(
         InvoiceData invoiceData,
-        InvoiceSubmissionRecord submission,
+        InvoiceExchangeRate? revenueRate,
         string sourceBaseName,
         DateOnly transactionDate,
         InvoiceExchangeRate? settlementRate,
@@ -173,8 +208,8 @@ public sealed class EwidencjaGenerator(
             return null;
 
         var missing = new List<string>();
-        if (submission.InvoiceData.ExchangeRate == null)
-            missing.Add("ksef-submission.InvoiceData.ExchangeRate");
+        if (revenueRate == null)
+            missing.Add("ksef-submission.InvoiceData.ExchangeRate (missing or inapplicable)");
         if (settlementRate == null)
             missing.Add("settlement exchange rate");
 
@@ -184,7 +219,7 @@ public sealed class EwidencjaGenerator(
             return null;
         }
 
-        decimal invoiceValuePln = RoundPln(revenueInInvoiceCurrency * submission.InvoiceData.ExchangeRate!.Rate);
+        decimal invoiceValuePln = RoundPln(revenueInInvoiceCurrency * revenueRate!.Rate);
         decimal settlementValuePln = RoundPln(revenueInInvoiceCurrency * settlementRate!.Rate);
         decimal differencePln = RoundPln(settlementValuePln - invoiceValuePln);
 
@@ -251,6 +286,10 @@ public sealed class EwidencjaGenerator(
             .Split('/', StringSplitOptions.RemoveEmptyEntries)
             .ElementAtOrDefault(1)
             ?? transactionDate.Month.ToString("00", CultureInfo.InvariantCulture);
+
+        DateOnly saleDate = InvoiceMath.ParseDate(InvoiceMath.GetSaleDate(invoiceData), "SaleDate");
+        if (saleDate.Year != transactionDate.Year || saleDate.Month != transactionDate.Month)
+            return $"RKUR/{invoiceOrdinal}/{saleDate:yyyy-MM}/{transactionDate.Year}/{currency}";
 
         return $"RKUR/{invoiceOrdinal}/{transactionDate.Year}/{currency}";
     }

@@ -44,12 +44,12 @@ public sealed class EwidencjaGeneratorTests
         Assert.Equal("USŁUGI PROGRAMISTYCZNE", entry.Notes);
         Assert.Equal(saleDate, entry.EntryDate);
         Assert.Equal(saleDate, entry.RevenueDate);
-        Assert.Equal(400m, entry.RevenuePln);
-        Assert.Equal(400m, result.Document.TotalRevenue);
-        Assert.Equal(400m, result.Document.TotalsByRate[12m]);
+        Assert.Equal(370m, entry.RevenuePln);
+        Assert.Equal(370m, result.Document.TotalRevenue);
+        Assert.Equal(370m, result.Document.TotalsByRate[12m]);
         Assert.Empty(result.MissingCurrencyDifferenceData);
         Assert.Empty(fixture.TransactionDateCalls);
-        Assert.Equal(("USD", saleDate), Assert.Single(fixture.ExchangeRateProvider.Calls));
+        Assert.Empty(fixture.ExchangeRateProvider.Calls);
     }
 
     [Fact]
@@ -257,6 +257,121 @@ public sealed class EwidencjaGeneratorTests
         Assert.Equal(0m, result.Document.TotalsByRate[17m]);
     }
 
+    [Theory]
+    [InlineData("2026-11", "2026-12", "f-01-11-2026", "RKUR/01/2026-11/2026/USD")]
+    [InlineData("2026-12", "2027-01", "f-01-12-2026", "RKUR/01/2026-12/2027/USD")]
+    public async Task PreviousMonthInvoice_ContributesDifferenceInPaymentMonth(
+        string invoiceMonth, string paymentMonth, string baseName, string documentNumber)
+    {
+        using var fixture = new EwidencjaFixture();
+        var saleDate = DateOnly.ParseExact($"{invoiceMonth}-15", "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var paymentDate = DateOnly.ParseExact($"{paymentMonth}-10", "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        fixture.ExchangeRateProvider.Set("USD", paymentDate, 4.15m);
+        fixture.AddInvoice(baseName,
+            currency: "USD",
+            unitPrice: 10000m,
+            transactionDate: paymentDate,
+            issueDate: saleDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            saleDate: saleDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            submissionRate: 4.05m,
+            folderMonth: invoiceMonth);
+
+        var original = await fixture.BuildAsync(invoiceMonth);
+        Assert.Equal(40500m, Assert.Single(original.Document.Entries).RevenuePln);
+        Assert.Empty(fixture.ExchangeRateProvider.Calls);
+
+        var result = await fixture.BuildAsync(paymentMonth);
+        var entry = Assert.Single(result.Document.Entries);
+        Assert.Equal(paymentDate, entry.EntryDate);
+        Assert.Equal(paymentDate, entry.RevenueDate);
+        Assert.Equal("Różnica kursowa", entry.Notes);
+        Assert.Equal(documentNumber, entry.AccountingDocumentNumber);
+        Assert.Equal(1000m, entry.RevenuePln);
+        Assert.Equal(1000m, result.Document.TotalsByRate[12m]);
+        Assert.Equal(("USD", paymentDate), Assert.Single(fixture.ExchangeRateProvider.Calls));
+        Assert.Equal($"{paymentMonth}-ewidencja.pdf", Path.GetFileName(result.OutputPath));
+        Assert.Equal(paymentMonth, Path.GetFileName(Path.GetDirectoryName(result.OutputPath)));
+
+        var repeated = await fixture.BuildAsync(paymentMonth);
+        var repeatedEntry = Assert.Single(repeated.Document.Entries);
+        Assert.Equal(entry.AccountingDocumentNumber, repeatedEntry.AccountingDocumentNumber);
+        Assert.Equal(entry.RevenuePln, repeatedEntry.RevenuePln);
+        Assert.Equal(result.OutputPath, repeated.OutputPath);
+    }
+
+    [Fact]
+    public async Task LookbackMonths_ControlsWhichOlderInvoicesAreDiscovered()
+    {
+        using var fixture = new EwidencjaFixture();
+        var paymentDate = new DateOnly(2026, 12, 10);
+        fixture.ExchangeRateProvider.Set("USD", paymentDate, 4.15m);
+        fixture.AddInvoice("f-01-09-2026", "USD", 10000m, paymentDate,
+            issueDate: "2026-09-15", saleDate: "2026-09-15", submissionRate: 4.05m, folderMonth: "2026-09");
+        fixture.AddInvoice("f-01-11-2026", "USD", 5000m, paymentDate,
+            issueDate: "2026-11-15", saleDate: "2026-11-15", submissionRate: 4.05m, folderMonth: "2026-11");
+        fixture.AddInvoice("f-01-12-2026", "PLN", 2000m, paymentDate,
+            issueDate: "2026-12-15", saleDate: "2026-12-15", folderMonth: "2026-12", includeConfirmation: false);
+
+        var currentOnly = await fixture.BuildAsync("2026-12", lookbackMonths: 0);
+        Assert.Equal(2000m, Assert.Single(currentOnly.Document.Entries).RevenuePln);
+        Assert.Empty(fixture.TransactionDateCalls);
+
+        var defaultLookup = await fixture.BuildAsync("2026-12");
+        Assert.Equal(2, defaultLookup.Document.Entries.Count);
+        Assert.Equal(2500m, defaultLookup.Document.TotalRevenue);
+        Assert.Equal("f-01-11-2026", defaultLookup.Document.Entries[0].SourceBaseName);
+        Assert.Equal("f-01-12-2026-ewidencja.pdf", Path.GetFileName(defaultLookup.OutputPath));
+        Assert.EndsWith("f-01-11-2026-Potwierdzenie.pdf", Assert.Single(fixture.TransactionDateCalls), StringComparison.Ordinal);
+
+        var extendedLookup = await fixture.BuildAsync("2026-12", lookbackMonths: 3);
+        Assert.Equal(3, extendedLookup.Document.Entries.Count);
+        Assert.Equal(3500m, extendedLookup.Document.TotalRevenue);
+        Assert.Equal(new[] { "f-01-09-2026", "f-01-11-2026", "f-01-12-2026" },
+            extendedLookup.Document.Entries.Select(entry => entry.SourceBaseName));
+        Assert.Equal(3, extendedLookup.Document.Entries.Select(entry => entry.AccountingDocumentNumber).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task PreviousMonthInvoice_WithEarlierPayment_DoesNotContributeToRequestedMonth()
+    {
+        using var fixture = new EwidencjaFixture();
+        fixture.AddInvoice("f-01-11-2026", "USD", 5000m, new DateOnly(2026, 11, 25),
+            issueDate: "2026-11-15", saleDate: "2026-11-15", submissionRate: 4.05m, folderMonth: "2026-11");
+        fixture.AddInvoice("f-01-12-2026", "PLN", 2000m, new DateOnly(2026, 12, 10),
+            issueDate: "2026-12-10", folderMonth: "2026-12", includeConfirmation: false);
+
+        var result = await fixture.BuildAsync("2026-12");
+
+        Assert.Equal(2000m, Assert.Single(result.Document.Entries).RevenuePln);
+        Assert.Empty(fixture.ExchangeRateProvider.Calls);
+    }
+
+    [Fact]
+    public async Task InvalidLookbackMonths_IsRejected()
+    {
+        using var fixture = new EwidencjaFixture();
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => fixture.BuildAsync("2026-12", lookbackMonths: -1));
+    }
+
+    [Fact]
+    public async Task InapplicableSubmissionRate_FallsBackForRevenueAndReportsMissingDifferenceData()
+    {
+        using var fixture = new EwidencjaFixture();
+        var saleDate = new DateOnly(2026, 7, 5);
+        var paymentDate = new DateOnly(2026, 7, 10);
+        fixture.ExchangeRateProvider.Set("USD", saleDate, 4m);
+        fixture.ExchangeRateProvider.Set("USD", paymentDate, 4.1m);
+        fixture.AddInvoice("f-01-07-2026", "USD", 100m, paymentDate,
+            saleDate: "2026-07-05", submissionRate: 3.7m, submissionRateEffectiveDate: "2026-07-05");
+
+        var result = await fixture.BuildAsync("2026-07");
+
+        Assert.Equal(400m, Assert.Single(result.Document.Entries).RevenuePln);
+        Assert.Contains("inapplicable", Assert.Single(result.MissingCurrencyDifferenceData), StringComparison.Ordinal);
+        Assert.Equal(new[] { ("USD", saleDate), ("USD", paymentDate) }, fixture.ExchangeRateProvider.Calls);
+    }
+
     private sealed class EwidencjaFixture : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"ksef-ewidencja-tests-{Guid.NewGuid():N}");
@@ -275,9 +390,11 @@ public sealed class EwidencjaGeneratorTests
             string? ksefNumber = "123-KSEF",
             decimal? submissionRate = null,
             string? exchangeDifferenceDocumentNumber = null,
-            bool includeConfirmation = true)
+            bool includeConfirmation = true,
+            string folderMonth = "2026-07",
+            string? submissionRateEffectiveDate = null)
         {
-            string monthDirectory = Path.Combine(_root, "2026-07");
+            string monthDirectory = Path.Combine(_root, folderMonth);
             Directory.CreateDirectory(monthDirectory);
             string yamlPath = Path.Combine(monthDirectory, $"{baseName}.yaml");
             string confirmationPath = Path.Combine(monthDirectory, $"{baseName}-Potwierdzenie.pdf");
@@ -286,7 +403,7 @@ public sealed class EwidencjaGeneratorTests
             string saleDateValue = saleDate ?? transactionDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
             File.WriteAllText(yamlPath, BuildYaml(invoiceNumber, issueDate, saleDateValue, currency, unitPrice, exchangeDifferenceDocumentNumber));
-            File.WriteAllText(submissionPath, BuildSubmissionJson(yamlPath, invoiceNumber, issueDate, saleDateValue, currency, unitPrice, ksefNumber, submissionRate));
+            File.WriteAllText(submissionPath, BuildSubmissionJson(yamlPath, invoiceNumber, issueDate, saleDateValue, currency, unitPrice, ksefNumber, submissionRate, submissionRateEffectiveDate));
             if (includeConfirmation)
             {
                 File.WriteAllText(confirmationPath, "not used by fake provider");
@@ -294,14 +411,14 @@ public sealed class EwidencjaGeneratorTests
             }
         }
 
-        public Task<EwidencjaGenerationResult> BuildAsync(string month)
+        public Task<EwidencjaGenerationResult> BuildAsync(string month, int lookbackMonths = EwidencjaGenerator.DefaultLookbackMonths)
         {
             var generator = new EwidencjaGenerator(
                 new InvoiceInputService(),
                 _transactionDateProvider,
                 ExchangeRateProvider);
 
-            return generator.BuildAsync(_root, DateOnly.ParseExact($"{month}-01", "yyyy-MM-dd", CultureInfo.InvariantCulture));
+            return generator.BuildAsync(_root, DateOnly.ParseExact($"{month}-01", "yyyy-MM-dd", CultureInfo.InvariantCulture), lookbackMonths: lookbackMonths);
         }
 
         public void Dispose()
@@ -364,15 +481,19 @@ public sealed class EwidencjaGeneratorTests
             string currency,
             decimal unitPrice,
             string? ksefNumber,
-            decimal? submissionRate)
+            decimal? submissionRate,
+            string? submissionRateEffectiveDate)
         {
+            string effectiveDate = submissionRateEffectiveDate
+                ?? DateOnly.ParseExact(saleDate, "yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    .AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string exchangeRateJson = submissionRate == null
                 ? "null"
                 : $$"""
                   {
                           "Currency": "{{currency}}",
                           "Table": "001/A/NBP/2026",
-                          "EffectiveDate": "{{saleDate}}",
+                          "EffectiveDate": "{{effectiveDate}}",
                           "Rate": {{submissionRate.Value.ToString(CultureInfo.InvariantCulture)}}
                         }
                   """;
